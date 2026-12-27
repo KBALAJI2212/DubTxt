@@ -1,20 +1,23 @@
 package io.github.kbalaji2212.dubtxt
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateRemoteModel
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import kotlin.concurrent.thread
 
-/** One downloadable item on the main screen. All callbacks arrive on the main thread. */
-abstract class Pack(val title: String, val sizeMb: Int) {
+/** One item the user can download and delete. All callbacks arrive on the main thread. */
+abstract class Pack(val title: String) {
+    abstract val sizeMb: Int
     var installed = false; protected set
     var busy = false; protected set
     var progress = -1; protected set
@@ -27,54 +30,90 @@ abstract class Pack(val title: String, val sizeMb: Int) {
     open val canCancel = false
 }
 
+/** Nothing is ever downloaded unless the user taps Download. */
 object Packs {
-    private var list: List<Pack>? = null
+    private val speechPacks = HashMap<SpeechModel, FilePack>()
+    private var speakerPack: FilePack? = null
+    private val packs = LinkedHashMap<String, Pack>()
 
-    fun all(context: Context): List<Pack> = list ?: listOf(
-        SpeechPack(context.applicationContext),
-        TranslationPack("ko", "Korean → English"),
-        TranslationPack("ja", "Japanese → English"),
-        TranslationPack("zh", "Chinese → English"),
-    ).also { list = it }
+    fun speech(context: Context, model: SpeechModel): FilePack =
+        speechPacks.getOrPut(model) { model.createPack(context.applicationContext) }
 
-    fun speech(context: Context) = all(context).first() as SpeechPack
-    fun translation(context: Context, language: String) =
-        all(context).filterIsInstance<TranslationPack>().firstOrNull { it.language == language }
+    fun speaker(context: Context): FilePack =
+        speakerPack ?: SpeakerWatch.createPack(context.applicationContext).also { speakerPack = it }
+
+    /** The pack [engine] needs for [language], or null when it does not support that language. */
+    fun translation(context: Context, engine: Engine, language: String): Pack? {
+        if (engine.online || language !in engine.languages) return null
+        val key = if (engine.packPerLanguage) "${engine.id}-$language" else engine.id
+        return packs.getOrPut(key) { engine.createPack(context.applicationContext, language) }
+    }
+
+    fun forEngine(context: Context, engine: Engine): List<Pack> =
+        engine.languages.mapNotNull { translation(context, engine, it) }.distinct()
+
+    fun all(context: Context): List<Pack> =
+        SpeechModel.entries.map { speech(context, it) } + speaker(context) + Engine.entries.flatMap { forEngine(context, it) }
 }
 
-/** SenseVoice: one model that recognizes Korean, Japanese, Chinese, Cantonese and English. */
-class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) {
-    private class Item(val name: String, val size: Long, val sha256: String)
+class PackFile(val name: String, val size: Long, val sha256: String)
 
+/** Files from a pinned revision. Each is checked before use, and interrupted downloads continue. */
+open class FilePack(
+    private val context: Context,
+    folder: String,
+    title: String,
+    private val base: String,
+    private val items: List<PackFile>,
+) : Pack(title) {
     private val main = Handler(Looper.getMainLooper())
-    private val dir = File(context.filesDir, "speech")
-    private val items = listOf(
-        Item("tokens.txt", 315_894, "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"),
-        Item("model.int8.onnx", 239_233_841, "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"),
-    )
+    val dir = File(context.filesDir, folder)
     @Volatile private var cancelled = false
 
-    val model get() = File(dir, "model.int8.onnx")
-    val tokens get() = File(dir, "tokens.txt")
+    override val sizeMb = (items.sumOf { it.size } shr 20).toInt()
     override val canCancel = true
+    fun file(name: String) = File(dir, name)
 
     override fun refresh() {
-        installed = items.all { File(dir, it.name).length() == it.size }
+        installed = items.all { file(it.name).length() == it.size }
         onChange()
     }
 
-    override fun download() {
-        if (busy) return
-        busy = true; cancelled = false; error = null; progress = 0
-        onChange()
-        thread(name = "speech-download") {
-            val failure = runCatching { fetchAll() }.exceptionOrNull()
-            main.post {
-                busy = false; progress = -1
-                error = if (failure == null || cancelled) null else failure.message ?: "Download failed"
-                refresh()
+    override fun download() = work {
+        val total = items.sumOf { it.size }
+        var before = 0L
+        for (item in items) {
+            if (file(item.name).length() != item.size) fetch(item) { report((before + it) * 100 / total) }
+            before += item.size
+        }
+    }
+
+    /** Uses a file the user downloaded, for models that require accepting a licence first. */
+    fun import(uri: Uri) = work {
+        val item = items.single()
+        requireSpace(item.size)
+        val part = file(item.name + ".part")
+        val input = context.contentResolver.openInputStream(uri) ?: throw IOException("Could not open the file")
+        input.use { source ->
+            FileOutputStream(part).use { out ->
+                val buffer = ByteArray(1 shl 20)
+                var done = 0L
+                while (true) {
+                    if (cancelled) throw IOException("Cancelled")
+                    val n = source.read(buffer)
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    done += n
+                    if (done > item.size) break
+                    report(done * 100 / item.size)
+                }
             }
         }
+        if (part.length() != item.size || sha256(part) != item.sha256) {
+            part.delete()
+            throw IOException("That is not ${item.name}, or it is damaged")
+        }
+        if (!part.renameTo(file(item.name))) throw IOException("Could not save the file")
     }
 
     override fun cancel() { cancelled = true }
@@ -85,14 +124,17 @@ class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) 
         refresh()
     }
 
-    private fun fetchAll() {
-        dir.mkdirs()
-        val total = items.sumOf { it.size }
-        var before = 0L
-        for (item in items) {
-            val target = File(dir, item.name)
-            if (target.length() != item.size) fetch(item, target) { report((before + it) * 100 / total) }
-            before += item.size
+    private fun work(block: () -> Unit) {
+        if (busy) return
+        busy = true; cancelled = false; error = null; progress = 0
+        onChange()
+        thread(name = "pack-$title") {
+            val failure = runCatching { dir.mkdirs(); block() }.exceptionOrNull()
+            main.post {
+                busy = false; progress = -1
+                error = if (failure == null || cancelled) null else failure.message ?: "Download failed"
+                refresh()
+            }
         }
     }
 
@@ -101,13 +143,16 @@ class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) 
         if (value != progress) main.post { if (busy) { progress = value; onChange() } }
     }
 
-    /** Downloads to a .part file, continues it after an interruption, and checks it before use. */
-    private fun fetch(item: Item, target: File, onBytes: (Long) -> Unit) {
-        val part = File(dir, item.name + ".part")
+    private fun requireSpace(bytes: Long) {
+        if (dir.usableSpace < bytes + 50_000_000) throw IOException("Not enough free storage")
+    }
+
+    private fun fetch(item: PackFile, onBytes: (Long) -> Unit) {
+        val part = file(item.name + ".part")
         if (part.length() > item.size) part.delete()
-        if (dir.usableSpace < item.size - part.length() + 50_000_000) throw IOException("Not enough free storage")
+        requireSpace(item.size - part.length())
         if (part.length() < item.size) {
-            val connection = URL("$BASE/${item.name}").openConnection() as HttpURLConnection
+            val connection = URL("$base/${item.name}").openConnection() as HttpURLConnection
             connection.connectTimeout = 15_000
             connection.readTimeout = 30_000
             if (part.length() > 0) connection.setRequestProperty("Range", "bytes=${part.length()}-")
@@ -115,7 +160,7 @@ class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) 
                 val code = connection.responseCode
                 if (code != 200 && code != 206) throw IOException("Server error $code")
                 var done = if (code == 206) part.length() else 0L
-                java.io.FileOutputStream(part, code == 206).use { out ->
+                FileOutputStream(part, code == 206).use { out ->
                     connection.inputStream.use { input ->
                         val buffer = ByteArray(128 * 1024)
                         while (true) {
@@ -137,7 +182,7 @@ class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) 
             part.delete()
             throw IOException("The file was damaged. Please download it again")
         }
-        if (!part.renameTo(target)) throw IOException("Could not save the file")
+        if (!part.renameTo(file(item.name))) throw IOException("Could not save the file")
     }
 
     private fun sha256(file: File): String {
@@ -152,17 +197,13 @@ class SpeechPack(context: Context) : Pack("Speech recognition (required)", 228) 
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
-
-    private companion object {
-        const val BASE = "https://huggingface.co/csukuangfj/" +
-            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07"
-    }
 }
 
 /** Google ML Kit translation model; translation runs on the phone. */
-class TranslationPack(val language: String, title: String) : Pack(title, 30) {
+class MlKitPack(language: String, title: String) : Pack(title) {
     private val manager get() = RemoteModelManager.getInstance()
-    private val remote get() = TranslateRemoteModel.Builder(language).build()
+    private val remote = TranslateRemoteModel.Builder(language).build()
+    override val sizeMb = 30
 
     override fun refresh() {
         manager.isModelDownloaded(remote).addOnSuccessListener { installed = it; onChange() }

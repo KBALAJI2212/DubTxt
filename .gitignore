@@ -20,3 +20,6 @@ CLAUDE.local.md
 env.sh
 .idea/
 .DS_Store
+
+# Built by scripts/build-native.sh
+app/src/main/jniLibs/
