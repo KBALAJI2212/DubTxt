@@ -1,0 +1,18 @@
+name: Problem report
+description: Subtitles are missing, wrong or slow
+body:
+  - type: input
+    id: phone
+    attributes: { label: Phone and Android version, placeholder: "iQOO 3, Android 12" }
+    validations: { required: true }
+  - type: input
+    id: app
+    attributes: { label: Video app and language, placeholder: "YouTube, Korean" }
+    validations: { required: true }
+  - type: dropdown
+    id: source
+    attributes: { label: Listening to, options: [Phone audio, Microphone] }
+  - type: textarea
+    id: problem
+    attributes: { label: What happened?, description: Include any message DubTxt showed. }
+    validations: { required: true }

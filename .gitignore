@@ -1,0 +1,22 @@
+# Build output
+.gradle/
+.kotlin/
+build/
+*.apk
+*.aab
+local.properties
+
+# Downloaded by scripts/fetch-deps.sh
+app/libs/
+
+# Never publish
+signing/
+*.jks
+*.keystore
+CLAUDE.local.md
+
+# Local tools
+.toolchain/
+env.sh
+.idea/
+.DS_Store
